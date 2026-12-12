@@ -339,6 +339,7 @@ select:focus{border-color:#4A555B;outline:none}
           <div class="seg" role="tablist">
             <button role="tab" data-mode="paper" aria-selected="true" title="保留白色边框，导出整张相纸">整张相纸</button>
             <button role="tab" data-mode="image" aria-selected="false" title="裁掉白边，只导出照片画面">只要画面</button>
+            <button role="tab" data-mode="scene" aria-selected="false" title="把画面放大虚化做底，相纸居中放置">带背景图</button>
           </div>
         </div>
 
@@ -1083,6 +1084,117 @@ function sideMinContrast(quad,g,w,h){
   return minC<1e9? minC : 0;
 }
 
+/* 边内收：以四条边内侧带的"最像白纸"的那条为白参考，
+   某条边内侧带明显不像白边 → 说明框穿过了背景 → 沿法线向内收到白边为止。
+   框已经贴准时四条边都像白边，不会被改动。 */
+function isectL(l1,l2){
+  var den=l1.dx*l2.dy - l1.dy*l2.dx;
+  if(Math.abs(den)<1e-7) return null;
+  var t=((l2.px-l1.px)*l2.dy - (l2.py-l1.py)*l2.dx)/den;
+  return {x:l1.px+l1.dx*t, y:l1.py+l1.dy*t};
+}
+function bandAvg(g,sat,w,h,px,py,nx,ny,o0,o1,ns){
+  var sl=0, ss=0, sl2=0, c=0;
+  for(var k=0;k<14;k++){
+    var t=(k+0.5)/14;
+    var ox=px+nx*(o0+(o1-o0)*t), oy=py+ny*(o0+(o1-o0)*t);
+    for(var j=-ns;j<=ns;j++){
+      var ix=Math.round(ox - ny*j), iy=Math.round(oy + nx*j);
+      if(ix<0||iy<0||ix>=w||iy>=h) continue;
+      var v=g[iy*w+ix];
+      sl+=v; sl2+=v*v; ss+=sat[iy*w+ix]; c++;
+    }
+  }
+  if(!c) return null;
+  var m=sl/c;
+  return {l:m, s:ss/c, sd:Math.sqrt(Math.max(0, sl2/c-m*m))};
+}
+
+/* 沿整条边取多个采样点（避开两端 18%），取各项的中位数，局部遮挡不会带偏判断 */
+function edgeBand(g,sat,w,h, gg, o0,o1){
+  var L=[], S=[], D=[];
+  for(var k=0;k<7;k++){
+    var t=0.18+0.64*(k/6);
+    var px=gg.ax+(gg.bx-gg.ax)*t, py=gg.ay+(gg.by-gg.ay)*t;
+    var b=bandAvg(g,sat,w,h, px,py, gg.nx,gg.ny, o0,o1, 2);
+    if(b){ L.push(b.l); S.push(b.s); D.push(b.sd); }
+  }
+  if(!L.length) return null;
+  function med(a){ a=a.slice().sort(function(x,y){return x-y;}); return a[a.length>>1]; }
+  return {l:med(L), s:med(S), sd:med(D)};
+}
+
+function pullEdgesToPaper(quad,g,sat,w,h){
+  var cx=0, cy=0, i, e;
+  for(i=0;i<4;i++){ cx+=quad[i].x/4; cy+=quad[i].y/4; }
+  var Rmax=Math.round(Math.min(w,h)*0.20);
+  var geo=[], din=[];
+  for(e=0;e<4;e++){
+    var a=quad[e], b=quad[(e+1)%4];
+    var ex=b.x-a.x, ey=b.y-a.y, el=Math.hypot(ex,ey);
+    if(el<12) return null;
+    var ux=ex/el, uy=ey/el, nx=-uy, ny=ux;
+    var mx=(a.x+b.x)/2, my=(a.y+b.y)/2;
+    if(nx*(mx-cx)+ny*(my-cy)<0){ nx=-nx; ny=-ny; }
+    var gg={ax:a.x, ay:a.y, bx:b.x, by:b.y, nx:nx, ny:ny, ux:ux, uy:uy};
+    geo.push(gg);
+    din.push(edgeBand(g,sat,w,h, gg, -18,-4));
+  }
+  // 白参考：四条内侧带里饱和度最低的那条（白边必然是低饱和）
+  var ref=null;
+  for(e=0;e<4;e++){
+    var d=din[e];
+    if(!d) continue;
+    if(!ref || d.s<ref.s || (Math.abs(d.s-ref.s)<3 && d.l>ref.l)) ref=d;
+  }
+  if(!ref) return null;
+
+  var lines=[], moved=false;
+  for(e=0;e<4;e++){
+    var gg=geo[e], d2=din[e], shift=0;
+    // 每条边都试一遍：只有"下端是白边且跨过去有明显跳变"的位置才算真正的相纸边
+    {
+      for(var r=18;r<=Rmax;r+=2){
+        var t2=edgeBand(g,sat,w,h, gg, -(r+14), -(r+4));
+        // 条件一：这里确实是白边（低饱和、亮度接近白参考、整条带均匀）
+        if(!t2 || Math.abs(t2.s-ref.s)>=7 || Math.abs(t2.l-ref.l)>=18 || t2.sd>=11) continue;
+        // 条件二：跨过这个位置必须有明显材质跳变，否则只是"白边内部挪了一下"
+        var oA=edgeBand(g,sat,w,h, gg, -(r-10), -(r-2));
+        var iB=edgeBand(g,sat,w,h, gg, -(r+2), -(r+10));
+        if(!oA||!iB) continue;
+        if(Math.abs(oA.l-iB.l)<13 && Math.abs(oA.s-iB.s)<10) continue;
+        shift=-r; break;
+      }
+    }
+    var nmx=gg.ax+(gg.bx-gg.ax)*0.5+gg.nx*shift,
+        nmy=gg.ay+(gg.by-gg.ay)*0.5+gg.ny*shift;
+    if(shift) moved=true;
+    lines.push({px:nmx, py:nmy, dx:gg.ux, dy:gg.uy});
+  }
+  if(!moved) return null;
+  var out=[];
+  for(i=0;i<4;i++){
+    var p2=isectL(lines[(i+3)%4], lines[i]);
+    if(!p2) return null;
+    out.push(p2);
+  }
+  var mv=0;
+  for(i=0;i<4;i++) mv=Math.max(mv, Math.hypot(out[i].x-quad[i].x, out[i].y-quad[i].y));
+  if(mv > Rmax*1.25) return null;
+  function ar(q){
+    var t3=0;
+    for(var k=0;k<4;k++){ var p3=q[k], q3=q[(k+1)%4]; t3 += p3.x*q3.y - q3.x*p3.y; }
+    return Math.abs(t3)/2;
+  }
+  var a0=ar(quad), a1=ar(out);
+  if(a1<a0*0.5 || a1>a0*1.02) return null;
+  for(i=0;i<4;i++){
+    var u1=out[(i+1)%4], v1=out[(i+2)%4];
+    if((u1.x-out[i].x)*(v1.y-u1.y)-(u1.y-out[i].y)*(v1.x-u1.x) < 0) return null;
+  }
+  return out;
+}
+
 /* 主检测入口，返回源图坐标下的四角 */
 /* 点选定位：以用户点击处为种子做泛洪，适合背景和相纸亮度接近的暗场景 */
 function seedQuad(srcCanvas, sx, sy){
@@ -1294,6 +1406,8 @@ function detectQuad(srcCanvas){
   var out=null;
   if(best && best.s>0.34){
     var base=fixOccluded(best.q,w,h);
+    var pulled=pullEdgesToPaper(base, g, sat, w, h);
+    if(pulled) base=pulled;
     var maxShift=Math.max(10, Math.min(w,h)*0.028);
     var snapped=snapQuad(base,g,w,h,9);
     var okSnap=!!snapped, m;
@@ -1408,7 +1522,8 @@ function warpCanvas(srcCanvas, quad, outW, outH){
   var c0y=(quad[0].y+quad[1].y+quad[2].y+quad[3].y)/4;
   var mwid=(dist(quad[0],quad[1])+dist(quad[3],quad[2]))/2;
   var mhei=(dist(quad[1],quad[2])+dist(quad[0],quad[3]))/2;
-  var kIn=Math.max(0.975, 1-Math.max(1.6, Math.min(mwid,mhei)*0.005)/Math.max(2,Math.min(mwid,mhei)));
+  // 内缩 0.6% 短边：把贴合误差带进来的那一两像素背景切掉，白边肉眼看不出变化
+  var kIn=Math.max(0.972, 1-Math.max(1.6, Math.min(mwid,mhei)*0.006)/Math.max(2,Math.min(mwid,mhei)));
   var qs=quad.map(function(p){
     return {x:c0x+(p.x-c0x)*kIn, y:c0y+(p.y-c0y)*kIn};
   });
@@ -1669,6 +1784,78 @@ function buildOut(pxW){
   return cv;
 }
 
+/* 带背景图：把相纸画面裁出来放大虚化成底，抠好的相纸居中浮在上面 */
+function sceneSize(pxW){
+  var pl=computePlate(pxW);
+  var land = pl.W >= pl.H;
+  return {W:Math.round(pxW), H:Math.round(pxW*(land?0.75:4/3)), land:land, pl:pl};
+}
+
+function drawCover(ctx, src, sx,sy,sw,sh, dw,dh){
+  var r=Math.max(dw/sw, dh/sh);
+  var cw=sw*r, ch=sh*r;
+  ctx.imageSmoothingEnabled=true; ctx.imageSmoothingQuality="high";
+  ctx.drawImage(src, sx,sy,sw,sh, (dw-cw)/2, (dh-ch)/2, cw, ch);
+}
+
+function buildScene(pxW){
+  var sc=sceneSize(pxW), outW=sc.W, outH=sc.H, pl=sc.pl;
+  var paper=warpCanvas(S.canvas, pl.quad||S.corners, pl.W, pl.H);
+
+  // 背景取样：相纸的画面区（不含白边）
+  var n=pl.inner;
+  var sx=Math.round(clamp(n.l,0,0.49)*pl.W), sy=Math.round(clamp(n.t,0,0.49)*pl.H);
+  var sw=Math.max(2,Math.round(pl.W*(1-clamp(n.l,0,0.49)-clamp(n.r,0,0.49))));
+  var sh=Math.max(2,Math.round(pl.H*(1-clamp(n.t,0,0.49)-clamp(n.b,0,0.49))));
+
+  var cv=document.createElement("canvas"); cv.width=outW; cv.height=outH;
+  var ctx=cv.getContext("2d");
+
+  // 先降到 1/14 再放大铺满 → 柔和虚化（不依赖 ctx.filter）
+  var t1=document.createElement("canvas");
+  t1.width=Math.max(6,Math.round(outW/14)); t1.height=Math.max(6,Math.round(outH/14));
+  drawCover(t1.getContext("2d"), paper, sx,sy,sw,sh, t1.width,t1.height);
+
+  ctx.imageSmoothingEnabled=true; ctx.imageSmoothingQuality="high";
+  var canFilter = (typeof ctx.filter === "string");
+  if(canFilter){
+    ctx.filter="blur("+Math.max(3,Math.round(outW/52))+"px)";
+    ctx.drawImage(t1, 0,0, outW,outH);
+    ctx.filter="none";
+  }else{
+    var t2=document.createElement("canvas");
+    t2.width=Math.round(t1.width*3); t2.height=Math.round(t1.height*3);
+    var c2=t2.getContext("2d");
+    drawCover(c2, t1, 0,0,t1.width,t1.height, t2.width,t2.height);
+    ctx.drawImage(t2, 0,0, outW,outH);
+  }
+
+  // 压暗 + 暗角，让相纸跳出来
+  ctx.fillStyle="rgba(9,10,12,.18)"; ctx.fillRect(0,0,outW,outH);
+  var vg=ctx.createRadialGradient(outW*0.5,outH*0.5, Math.min(outW,outH)*0.30,
+                                  outW*0.5,outH*0.5, Math.max(outW,outH)*0.64);
+  vg.addColorStop(0,"rgba(0,0,0,0)"); vg.addColorStop(1,"rgba(0,0,0,.36)");
+  ctx.fillStyle=vg; ctx.fillRect(0,0,outW,outH);
+
+  // 前景相纸居中（横版高占 0.74，竖版按宽不溢出）
+  var fh=Math.round(outH*0.74), fw=Math.round(fh*pl.W/pl.H);
+  if(fh>outH*0.86){ fh=Math.round(outH*0.86); fw=Math.round(fh*pl.W/pl.H); }
+  if(fw>outW*0.86){ fw=Math.round(outW*0.86); fh=Math.round(fw*pl.H/pl.W); }
+  var fx=Math.round((outW-fw)/2), fy=Math.round((outH-fh)/2);
+
+  ctx.save();
+  ctx.shadowColor="rgba(0,0,0,.5)";
+  ctx.shadowBlur=Math.round(outW*0.042);
+  ctx.shadowOffsetY=Math.round(outW*0.013);
+  ctx.drawImage(paper, fx,fy,fw,fh);
+  ctx.restore();
+  return cv;
+}
+
+function buildComposite(pxW){
+  return S.mode==="scene" ? buildScene(pxW) : buildOut(pxW);
+}
+
 var previewJob=0;
 function schedulePreview(){
   var my=++previewJob;
@@ -1681,7 +1868,7 @@ function schedulePreview(){
 
 function renderPreview(){
   var px = S.drag ? 250 : PREVIEW_W;
-  var cv = buildOut(px);
+  var cv = buildComposite(px);
   var box=el.preview;
   var old=box.querySelector("canvas");
   if(old) old.remove();
@@ -1945,7 +2132,9 @@ function updateMeta(){
   var tilt=(Math.abs(a1)+Math.abs(a2))/2;
   $("mTilt").textContent = tilt.toFixed(1)+"°";
   var o;
-  if(S.mode==="image"){
+  if(S.mode==="scene"){
+    var ss=sceneSize(OUT_W); o={W:ss.W, H:ss.H};
+  }else if(S.mode==="image"){
     var n=pl.inner;
     o={W:Math.round(pl.W*(1-n.l-n.r)), H:Math.round(pl.H*(1-n.t-n.b))};
   }else{
@@ -2042,7 +2231,7 @@ function autoInner(){
    12. 导出
    ============================================================ */
 function exportCanvas(){
-  return buildOut(OUT_W);
+  return S.mode==="scene" ? buildScene(OUT_W) : buildOut(OUT_W);
 }
 
 function stampName(){
@@ -2057,7 +2246,7 @@ function savePNG(){
     if(!blob){ toast("导出失败"); return; }
     var a=document.createElement("a");
     a.href=URL.createObjectURL(blob);
-    a.download=stampName()+(S.mode==="image"?"-画面":"")+".png";
+    a.download=stampName()+(S.mode==="image"?"-画面":(S.mode==="scene"?"-底图":""))+".png";
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(function(){ URL.revokeObjectURL(a.href); }, 4000);
     toast("已保存 "+cv.width+"×"+cv.height);
@@ -2107,7 +2296,7 @@ document.querySelectorAll(".seg [data-mode]").forEach(function(btn){
     $("grpInner").hidden = (S.mode!=="image");
     $("btnSave").textContent="";
     $("btnSave").innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3v12m0 0-4.5-4.5M12 15l4.5-4.5M4 17v2.5A1.5 1.5 0 0 0 5.5 21h13a1.5 1.5 0 0 0 1.5-1.5V17"/></svg>'+
-      (S.mode==="image" ? "保存画面 PNG" : "保存透明 PNG");
+      (S.mode==="image" ? "保存画面 PNG" : (S.mode==="scene" ? "保存带背景 PNG" : "保存透明 PNG"));
     render();
   });
 });
