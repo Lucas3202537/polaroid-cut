@@ -1791,43 +1791,46 @@ function sceneSize(pxW){
   return {W:Math.round(pxW), H:Math.round(pxW*(land?0.75:4/3)), land:land, pl:pl};
 }
 
-function drawCover(ctx, src, sx,sy,sw,sh, dw,dh){
+function drawCoverRect(ctx, src, sx,sy,sw,sh, dx,dy,dw,dh){
   var r=Math.max(dw/sw, dh/sh);
   var cw=sw*r, ch=sh*r;
   ctx.imageSmoothingEnabled=true; ctx.imageSmoothingQuality="high";
-  ctx.drawImage(src, sx,sy,sw,sh, (dw-cw)/2, (dh-ch)/2, cw, ch);
+  ctx.drawImage(src, sx,sy,sw,sh, dx+(dw-cw)/2, dy+(dh-ch)/2, cw, ch);
+}
+function drawCover(ctx, src, sx,sy,sw,sh, dw,dh){
+  drawCoverRect(ctx, src, sx,sy,sw,sh, 0,0,dw,dh);
 }
 
 function buildScene(pxW){
   var sc=sceneSize(pxW), outW=sc.W, outH=sc.H, pl=sc.pl;
   var paper=warpCanvas(S.canvas, pl.quad||S.corners, pl.W, pl.H);
 
-  // 背景取样：相纸的画面区（不含白边）
+  // 背景取样：画面区再往里收 12%，避开内框误差带进来的白边（否则放大成一条白带）
   var n=pl.inner;
-  var sx=Math.round(clamp(n.l,0,0.49)*pl.W), sy=Math.round(clamp(n.t,0,0.49)*pl.H);
-  var sw=Math.max(2,Math.round(pl.W*(1-clamp(n.l,0,0.49)-clamp(n.r,0,0.49))));
-  var sh=Math.max(2,Math.round(pl.H*(1-clamp(n.t,0,0.49)-clamp(n.b,0,0.49))));
+  var ax=clamp(n.l,0,0.49)*pl.W, ay=clamp(n.t,0,0.49)*pl.H;
+  var aw=pl.W*(1-clamp(n.l,0,0.49)-clamp(n.r,0,0.49));
+  var ah=pl.H*(1-clamp(n.t,0,0.49)-clamp(n.b,0,0.49));
+  var pad=0.12;
+  var sx=Math.round(ax+aw*pad), sy=Math.round(ay+ah*pad);
+  var sw=Math.max(2,Math.round(aw*(1-2*pad))), sh=Math.max(2,Math.round(ah*(1-2*pad)));
 
   var cv=document.createElement("canvas"); cv.width=outW; cv.height=outH;
   var ctx=cv.getContext("2d");
 
-  // 先降到 1/14 再放大铺满 → 柔和虚化（不依赖 ctx.filter）
-  var t1=document.createElement("canvas");
-  t1.width=Math.max(6,Math.round(outW/14)); t1.height=Math.max(6,Math.round(outH/14));
-  drawCover(t1.getContext("2d"), paper, sx,sy,sw,sh, t1.width,t1.height);
-
-  ctx.imageSmoothingEnabled=true; ctx.imageSmoothingQuality="high";
+  // 底图直接由相纸原分辨率放大，只做一次模糊：细节保留、不会糊成色块
+  var pad2=Math.round(Math.min(outW,outH)*0.10);   // 溢出边，避免模糊把边缘啃出透明缝
   var canFilter = (typeof ctx.filter === "string");
+  var blurR = Math.max(8, Math.round(outW/68));
+  ctx.imageSmoothingEnabled=true; ctx.imageSmoothingQuality="high";
   if(canFilter){
-    ctx.filter="blur("+Math.max(3,Math.round(outW/52))+"px)";
-    ctx.drawImage(t1, 0,0, outW,outH);
+    ctx.filter="blur("+blurR+"px)";
+    drawCoverRect(ctx, paper, sx,sy,sw,sh, -pad2,-pad2, outW+pad2*2, outH+pad2*2);
     ctx.filter="none";
   }else{
-    var t2=document.createElement("canvas");
-    t2.width=Math.round(t1.width*3); t2.height=Math.round(t1.height*3);
-    var c2=t2.getContext("2d");
-    drawCover(c2, t1, 0,0,t1.width,t1.height, t2.width,t2.height);
-    ctx.drawImage(t2, 0,0, outW,outH);
+    var t1=document.createElement("canvas");
+    t1.width=Math.max(8,Math.round(outW/5)); t1.height=Math.max(8,Math.round(outH/5));
+    drawCover(t1.getContext("2d"), paper, sx,sy,sw,sh, t1.width,t1.height);
+    drawCoverRect(ctx, t1, 0,0,t1.width,t1.height, -pad2,-pad2, outW+pad2*2, outH+pad2*2);
   }
 
   // 压暗 + 暗角，让相纸跳出来
